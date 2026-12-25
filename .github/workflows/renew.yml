@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    - cron: '0 0 * * *' # 每天北京时间08:00 (UTC 00:00; GitHub 定时常有延迟, 08:00 触发留足余量)
   workflow_dispatch:
 
 jobs:
