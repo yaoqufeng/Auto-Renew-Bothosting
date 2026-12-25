@@ -618,6 +618,10 @@ def format_countdown(countdown_str: str) -> str:
 
 # 归一化日期为 YYYY/MM/DD
 def normalize_date(date_str: str) -> str:
+    # 中文日期 "2026年12月26日" -> "2026/12/26"
+    m = re.match(r"(\d{4})年(\d{1,2})月(\d{1,2})日", date_str)
+    if m:
+        return f"{m.group(1)}/{int(m.group(2)):02d}/{int(m.group(3)):02d}"
     parts = date_str.split('/')
     if len(parts) == 3:
         if len(parts[2]) == 4:   # MM/DD/YYYY
@@ -628,11 +632,13 @@ def normalize_date(date_str: str) -> str:
 
 DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
 
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+# 获取过期日期 (中英文日期格式都认; 账单页是中文的, 到期行如 "2026年12月26日 到期")
+DATE_RE = r"(\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
 def extract_expiry_date(page_source: str) -> str:
     patterns = [
         r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
+        DATE_RE + r"\s*到期",                   # 中文: "2026年12月26日 到期"
+        r"到期[^0-9]{0,6}" + DATE_RE,           # 中文: "到期时间 2026年12月26日"
         DATE_RE,                                # 兜底匹配
     ]
     
@@ -656,7 +662,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v2"
+SCRIPT_VERSION = "2026-12-25-zh-fix-v1"
 
 
 # 主流程
@@ -754,7 +760,7 @@ def main():
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
-            return
+            return 1
 
         # 提取当前到期日期
         sb.sleep(3)
@@ -772,6 +778,7 @@ def main():
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
+            'button:contains("续期免费套餐")',
             'type:button("Renew free plan")',
             'button:contains("Renew free plan")',
             '[class*="btn btn-primary btn-sm"]',
@@ -781,13 +788,14 @@ def main():
             try:
                 if sb.is_element_visible(selector):
                     button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
+                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" / "HH:MM:SS 后可续期" 都表示冷却中
+                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I) \
+                        or re.search(r"(\d{1,2}:\d{2}:\d{2})\s*后可续期", button_text)
                     if match:
                         countdown_text = match.group(1)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
+                    elif "Renew" in button_text or "续期" in button_text:
                         outer_renew_selector = selector
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
@@ -811,7 +819,7 @@ def main():
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                return 1
 
             # 点击续期按钮后偶尔弹出广告插页 (google_vignette): 先点 Close,
             # 关不掉就刷新页面并重新点击续期按钮
@@ -840,6 +848,7 @@ def main():
             # 有时会先弹出 "Ads keep the free plan free" 提示框, 需先点
             # "Continue with the free plan" 才能进入续期弹窗 (有时不弹, 直接进弹窗)
             continue_selectors = [
+                'button:contains("继续使用免费套餐")',
                 'button:contains("Continue with the free plan")',
                 'div[role="dialog"] button.btn-ghost:contains("Continue with the free plan")',
                 'xpath://button[contains(normalize-space(.), "Continue with the free plan")]',
@@ -882,20 +891,25 @@ def main():
                     pass
                 print("❌ Turnstile 验证最终未通过，脚本退出")
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                return 1
 
             # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
             time.sleep(5) 
 
             modal_button_clicked = False
-            try:
-                selector = 'div[role="dialog"] button.btn-primary' 
-                sb.click(selector, timeout=8)
-                modal_button_clicked = True
-                print("✅ 已点击续期按钮")
-            except Exception as e:
-                print(f"续期按钮点击失败: {e}")
+            for selector in ['div[role="dialog"] button.btn-primary', 'button:contains("续期 4 天")', 'button:contains("Renew")']:
+                try:
+                    sb.click(selector, timeout=8)
+                    modal_button_clicked = True
+                    print(f"✅ 已点击续期按钮 ({selector})")
+                    break
+                except Exception as e:
+                    print(f"续期按钮点击失败 ({selector}): {e}")
+            if not modal_button_clicked:
+                print("❌ 续期确认按钮点击失败，脚本退出")
+                send_telegram_message(format_notification("❌ 续期失败", error="续期确认按钮点击失败"))
+                return 1
 
             sb.sleep(5)
             sb.refresh()
@@ -909,7 +923,8 @@ def main():
             except Exception:
                 new_page_text = sb.get_page_source()
             new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text)
+            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s+(\d{1,2}:\d{2}:\d{2})", new_page_text) \
+                or re.search(r"(\d{1,2}:\d{2}:\d{2})\s*后可续期", new_page_text)
             if new_match:
                 new_countdown = new_match.group(1)
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
@@ -941,6 +956,7 @@ def main():
                             expiry_date=current_expiry or "（未获取到）"
                         )
                     )
+                    return 1
 
         else:
             if countdown_text:
@@ -954,16 +970,17 @@ def main():
                     )
                 )
             else:
-                print("ℹ️ 未找到续期按钮或倒计时，状态未知")
+                print("❌ 未找到续期按钮或倒计时，状态未知")
                 send_telegram_message(
                     format_notification(
-                        "ℹ️ 无需续期",
-                        extra="当前状态未知，请手动检查",
+                        "❌ 状态未知",
+                        extra="未找到续期按钮或倒计时，请手动检查",
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+                return 1
 
         print("🏁 脚本执行完毕")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
