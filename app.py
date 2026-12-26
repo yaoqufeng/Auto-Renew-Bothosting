@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os, re, sys, time, random, shutil, requests, subprocess,ctypes
+from datetime import date
 from seleniumbase import SB
 
 # Windows 控制台默认 cp1252/GBK, 输出中文/emoji 会 UnicodeEncodeError; 强制 UTF-8
@@ -662,7 +663,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-25-zh-fix-v1"
+SCRIPT_VERSION = "2026-12-26-window-check-v1"
 
 
 # 主流程
@@ -773,6 +774,30 @@ def main():
             print(f"📅 当前到期日期: {current_expiry}")
         else:
             print("⚠️ 未能提取当前到期日期")
+
+        # 续期窗口判断: 免费套餐只能在到期前约 24 小时内续, 但按钮冷却(上次续期后
+        # 24h)过后按钮会提前变回可点。只看按钮是否可点, 会在窗口未开时白白触发第
+        # 二次 Turnstile (第 127 次运行就是这么失败的)。用已解析的到期日作闸:
+        # 距到期 > 1 天时直接报"未到续期时间"正常退出, 不点按钮、不碰 Turnstile。
+        # 2026-12-25 手动续期曾在到期前约 39 小时成功, 故窗口按"距到期 <= 1 天"放行。
+        if current_expiry:
+            try:
+                _y, _m, _d = [int(x) for x in current_expiry.split("/")]
+                _exp = date(_y, _m, _d)
+                _today = date.fromtimestamp(time.time() + 8 * 3600)  # 北京时间日期
+                _days = (_exp - _today).days
+                if _days > 1:
+                    print(f"⏳ 未到续期时间, 到期 {current_expiry}, 还有 {_days} 天, 跳过续期")
+                    send_telegram_message(
+                        format_notification(
+                            "⏳ 未到续期时间",
+                            extra=f"⏱️ 距到期还有 {_days} 天, 续期窗口未开",
+                            expiry_date=current_expiry
+                        )
+                    )
+                    return 0
+            except Exception as _e:
+                print(f"⚠️ 续期窗口判断失败 ({_e}), 按原逻辑继续")
 
         # 寻找外部续期按钮
         outer_renew_selector = None
