@@ -441,7 +441,19 @@ def _wait_ad_gone(sb, secs=3.0) -> bool:
     return not is_ad_vignette(sb)
 
 
-def close_ad_vignette(sb, attempts=3) -> bool:
+def _press_escape(sb) -> bool:
+    """按一次 Escape (CDP), 有些插页没 Close 按钮、按 Esc 可关。返回是否发出。永不抛错。"""
+    try:
+        for t in ("keyDown", "keyUp"):
+            sb.driver.execute_cdp_cmd("Input.dispatchKeyEvent",
+                                      {"type": t, "key": "Escape", "code": "Escape",
+                                       "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27})
+        return True
+    except Exception:
+        return False
+
+
+def close_ad_vignette(sb, attempts=5) -> bool:
     """盖着广告弹窗就点 Close 关掉; 没有弹窗直接返回 True。插页消失才算成功。"""
     if not is_ad_vignette(sb):
         return True
@@ -457,7 +469,7 @@ def close_ad_vignette(sb, attempts=3) -> bool:
                 pass
 
 
-def _close_ad_vignette(sb, attempts=3) -> bool:
+def _close_ad_vignette(sb, attempts=5) -> bool:
     try:
         main = sb.driver.current_window_handle
     except Exception:
@@ -486,8 +498,14 @@ def _close_ad_vignette(sb, attempts=3) -> bool:
                 print(f"⚠️ 鼠标点击失败: {e}")
         else:
             print("ℹ️ 广告弹窗里暂未找到 Close 按钮")
+            _diag_ad(sb)   # 留档: 当时页面上有哪些 iframe, 便于判断 Close 藏在哪
             if _wait_ad_gone(sb, 2):
                 break
+            # 没 Close 按钮的插页: 试按 Escape 关掉, 并记录走了哪条路
+            if _press_escape(sb):
+                print("⌨️ 已按 Escape 尝试关闭广告弹窗")
+                if _wait_ad_gone(sb, 2):
+                    break
         if i < attempts - 1:
             print("⏳ 广告弹窗还没关掉 (Close 可能在进度条走完前无效), 重试...")
     if main is not None:
@@ -571,6 +589,8 @@ def ensure_no_ad(sb, renew_selector=None) -> bool:
 # 广告关闭逻辑只认 Google 插页, 对它没辙。面板按可见文字定位, 不依赖 class 名
 # (Turnstile 内部类名随时会变); 检测走 JS (CDP), 关闭先走 WebDriver 真实点击 X,
 # 失败则退到面板右上角坐标点击。所有入口 try/except 包裹, 永不抛错。
+# v2 补充 (#135 教训): 面板在跨域 Turnstile iframe 里, 顶层文档永远搜不到,
+# 本段检测只作次级路径; 主路径是下面的 CDP 坐标关闭 (close_privacy_panel_cdp)。
 
 _PRIVACY_PANEL_JS = """
 (function () {
@@ -769,6 +789,60 @@ def diag_privacy_panel(sb):
         print(f"   [privacy] state=unknown ({type(e).__name__})")
 
 
+# ---------- v2: 隐私面板 CDP 坐标关闭 ----------
+# v1 失败教训 (#135): 面板不在顶层文档里 (跨域 Turnstile iframe, CDP hasDoc=False),
+# 顶层 JS 永远搜不到, 每轮 privacy=absent, 但三张失败截图里面板明明盖着验证框左侧。
+# 面板位置相对验证框固定, 两次失败截图实测一致 (#134: X=(370,316), #135: X=(371,317),
+# 验证框均为 x=336, y=327): 面板 X ≈ (验证框 x + 34, 验证框 y - 10)。
+# v2 用 CDP 读到的实时验证框位置换算, 每轮点击前在该坐标点一次真实鼠标
+# (Input.dispatchMouseEvent 按坐标命中, 不分文档归属, iframe 里的面板同样能点到)。
+# 无面板时该点是弹窗内验证框上方的空白处 (说明文字与验证框之间的间隙), 点到无害。
+# 面板是否真走了无法从顶层 DOM 验证, 以随后点击后 token 是否出现为准; 每次尝试都
+# 截图留档 (privacy_panel_cdp.png)。永不抛错。
+_PRIVACY_X_DX = 34    # 面板 X 相对验证框左缘的横向偏移 (两次失败截图实测)
+_PRIVACY_X_DY = -10   # 面板 X 相对验证框上缘的纵向偏移
+
+
+def _privacy_close_xy_cdp(sb):
+    """用 CDP 读实时验证框位置, 换算面板 X 的视口坐标; 拿不到验证框返回 None。永不抛错。"""
+    try:
+        ifr = _cdp_turnstile_iframes(sb)
+        if ifr:
+            for f in ifr:
+                if f.get("box"):
+                    x, y, w, h = f["box"]
+                    return [x + _PRIVACY_X_DX, y + _PRIVACY_X_DY]
+        st = js(sb, TURNSTILE_STATE_JS, {}) or {}
+        wr = st.get("wrapRect") or {}
+        if wr.get("x") is not None and wr.get("y") is not None:
+            return [wr["x"] + _PRIVACY_X_DX, wr["y"] + _PRIVACY_X_DY]
+    except Exception:
+        pass
+    return None
+
+
+def close_privacy_panel_cdp(sb) -> str:
+    """v2: 在面板 X 的坐标上点一次真实鼠标 (CDP)。返回 done(x,y)/missed(原因)。
+    放在每轮 Turnstile 点击前执行。永不抛错。"""
+    try:
+        xy = _privacy_close_xy_cdp(sb)
+        if xy is None:
+            print("   [privacy-cdp] missed: 拿不到验证框位置, 跳过坐标关闭")
+            return "missed(no-widget-box)"
+        x, y = int(xy[0]), int(xy[1])
+        _mouse_click(sb, x, y)
+        print(f"   [privacy-cdp] done: 坐标点击面板 X ({x}, {y})")
+        try:
+            sb.save_screenshot("privacy_panel_cdp.png")
+        except Exception:
+            pass
+        sb.sleep(1)
+        return f"done({x},{y})"
+    except Exception as e:
+        print(f"   [privacy-cdp] missed: {type(e).__name__}: {str(e)[:80]}")
+        return "missed(error)"
+
+
 def wait_turnstile_present(sb, timeout=12, interval=1.0) -> bool:
     """Turnstile 脚本异步渲染, 轮询等待组件出现。"""
     deadline = time.time() + timeout
@@ -868,9 +942,10 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
         dpr = float(parts[4] or 1) or 1.0
         # screenX/Y 与 client 坐标同处 CSS 像素空间; 进程 DPI-unaware 时
         # SetCursorPos 也按逻辑坐标处理, 直接用 CSS 坐标相加即可。
+        # 注意: 日志里的屏幕坐标 = 视口坐标 + 窗口偏移, 对照验证框位置时看视口坐标。
         ax = int(coords["cx"]) + sx
         ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay}) [dpr={dpr}]")
+        print(f"🖱️ 底层点击 Turnstile 视口=({coords['cx']},{coords['cy']}) 屏幕=({ax}, {ay}) [dpr={dpr}]")
         _os_click(ax, ay)
         time.sleep(3)
         return True
@@ -949,6 +1024,8 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             if is_ad_vignette(sb):   # 广告弹窗盖住验证框时先关掉
                 ensure_no_ad(sb)
             # Turnstile 自带隐私面板 ("How your data is used") 也会盖住验证框 (#134 失败原因)
+            # v1 顶层 DOM 检测够不着跨域 iframe 里的面板 (#135: 每轮 privacy=absent 但截图里盖着),
+            # v2 改用 CDP 坐标关闭: 按实时验证框位置换算面板 X, 每轮点击前点一次。
             priv = "absent"
             try:
                 if is_privacy_panel(sb):
@@ -957,10 +1034,11 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
                         priv = "closed"
             except Exception:
                 priv = "unknown"
+            cdp_close = close_privacy_panel_cdp(sb)
             st = js(sb, TURNSTILE_STATE_JS, {}) or {}
             print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
                   f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
-                  f"ts={st.get('ts')} win={st.get('win')} env={st.get('env')} privacy={priv}")
+                  f"ts={st.get('ts')} win={st.get('win')} env={st.get('env')} privacy={priv} cdp_close={cdp_close}")
             cdp_ifr = _cdp_turnstile_iframes(sb)
             if cdp_ifr is not None:
                 print(f"🔎 CDP 穿透 iframe: {cdp_ifr}")
@@ -1055,7 +1133,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-31-privacy-panel-v1"
+SCRIPT_VERSION = "2026-12-31-privacy-panel-v2"
 
 
 # 主流程
