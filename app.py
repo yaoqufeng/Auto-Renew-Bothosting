@@ -565,6 +565,210 @@ def ensure_no_ad(sb, renew_selector=None) -> bool:
     return not is_ad_vignette(sb)
 
 
+# ---------- Turnstile 自带隐私面板 ("How your data is used") ----------
+# #134 失败原因 (2026-12-31, 证据 evidence-134/): 续期弹窗的 Turnstile 旁弹出
+# 隐私面板, 盖住验证框左侧复选框位置, 6 次点击全落在面板上, token 始终为 0。
+# 广告关闭逻辑只认 Google 插页, 对它没辙。面板按可见文字定位, 不依赖 class 名
+# (Turnstile 内部类名随时会变); 检测走 JS (CDP), 关闭先走 WebDriver 真实点击 X,
+# 失败则退到面板右上角坐标点击。所有入口 try/except 包裹, 永不抛错。
+
+_PRIVACY_PANEL_JS = """
+(function () {
+    var out = {present: false, x: 0, y: 0, w: 0, h: 0, cx: 0, cy: 0};
+    var els = document.querySelectorAll('body *');
+    var node = null;
+    for (var i = 0; i < els.length; i++) {
+        var cn = els[i].childNodes;
+        for (var j = 0; j < cn.length; j++) {
+            if (cn[j].nodeType === 3 && cn[j].nodeValue.trim() === 'How your data is used') {
+                node = els[i]; break;
+            }
+        }
+        if (node) break;
+    }
+    if (!node) return out;
+    var p = node;
+    for (var k = 0; k < 6 && p; k++) {
+        var r = p.getBoundingClientRect();
+        if (r.width > 150 && r.height > 80) break;
+        p = p.parentElement;
+    }
+    if (!p) return out;
+    var pr = p.getBoundingClientRect();
+    if (pr.width <= 0 || pr.height <= 0) return out;
+    var cs = window.getComputedStyle(p);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return out;
+    var cx = pr.right - 14, cy = pr.top + 14;   // 兜底: 面板右上角 (截图里 X 就在那)
+    var cands = p.querySelectorAll('button, [role="button"], a, span, div');
+    for (var m = 0; m < cands.length; m++) {
+        var el = cands[m];
+        var t = (el.textContent || '').trim();
+        var al = (el.getAttribute('aria-label') || '').toLowerCase();
+        if (t === '×' || t === '✕' || t === 'x' || t === 'X' || al.indexOf('close') !== -1) {
+            var cr = el.getBoundingClientRect();
+            if (cr.width > 0 && cr.height > 0 && cr.top >= pr.top - 4 && cr.top <= pr.top + 44
+                && cr.right >= pr.right - 44) {
+                cx = cr.left + cr.width / 2; cy = cr.top + cr.height / 2;
+                break;
+            }
+        }
+    }
+    out.present = true;
+    out.x = Math.round(pr.left); out.y = Math.round(pr.top);
+    out.w = Math.round(pr.width); out.h = Math.round(pr.height);
+    out.cx = Math.round(cx); out.cy = Math.round(cy);
+    return out;
+})()
+"""
+
+_PRIVACY_CLOSE_EL_JS = """
+var title = arguments[0];
+var p = title;
+for (var k = 0; k < 6 && p; k++) {
+    var r = p.getBoundingClientRect();
+    if (r.width > 150 && r.height > 80) break;
+    p = p.parentElement;
+}
+if (!p) return null;
+var pr = p.getBoundingClientRect();
+var cands = p.querySelectorAll('button, [role="button"], a, span, div');
+for (var i = 0; i < cands.length; i++) {
+    var el = cands[i];
+    var t = (el.textContent || '').trim();
+    var al = (el.getAttribute('aria-label') || '').toLowerCase();
+    if (t === '×' || t === '✕' || t === 'x' || t === 'X' || al.indexOf('close') !== -1) {
+        var cr = el.getBoundingClientRect();
+        if (cr.width > 0 && cr.height > 0 && cr.top >= pr.top - 4 && cr.top <= pr.top + 44
+            && cr.right >= pr.right - 44) return el;
+    }
+}
+return null;
+"""
+
+
+def _privacy_panel_rect(sb):
+    """JS 检测隐私面板: 返回 {'rect': [x, y, w, h], 'close_xy': [x, y]} 或 None。永不抛错。"""
+    try:
+        info = js(sb, _PRIVACY_PANEL_JS, None)
+    except Exception:
+        return None
+    if not isinstance(info, dict) or not info.get("present"):
+        return None
+    try:
+        return {"rect": [info["x"], info["y"], info["w"], info["h"]],
+                "close_xy": [info["cx"], info["cy"]]}
+    except Exception:
+        return None
+
+
+def is_privacy_panel(sb) -> bool:
+    """页面上是否盖着 Turnstile 的 'How your data is used' 隐私面板 (按可见文字认, 不依赖 class 名)"""
+    return _privacy_panel_rect(sb) is not None
+
+
+def _privacy_close_element(sb):
+    """面板里的 X 按钮 WebElement (WebDriver 点击用); 找不到返回 None。永不抛错。"""
+    try:
+        titles = sb.driver.find_elements("xpath", "//*[text()[normalize-space()='How your data is used']]")
+    except Exception:
+        return None
+    for t in titles:
+        try:
+            if not t.is_displayed():
+                continue
+            el = sb.driver.execute_script(_PRIVACY_CLOSE_EL_JS, t)
+        except Exception:
+            continue
+        if el is not None:
+            return el
+    return None
+
+
+def _close_privacy_panel(sb, attempts=3) -> bool:
+    for i in range(attempts):
+        info = _privacy_panel_rect(sb)
+        if info is None:
+            return True
+        print("🔒 检测到 Turnstile 隐私面板, 尝试点击右上角 X 关闭...")
+        try:
+            sb.save_screenshot("privacy_panel.png")   # 留档: 面板长什么样
+        except Exception:
+            pass
+        clicked = False
+        # 1) WebDriver 真实点击 X 按钮
+        try:
+            el = _privacy_close_element(sb)
+            if el is not None:
+                el.click()
+                clicked = True
+                print("🖱️ 已点击隐私面板的 X (WebDriver)")
+        except Exception as e:
+            print(f"⚠️ 点击隐私面板 X 出错: {type(e).__name__}: {str(e)[:80]}")
+        # 2) 没点到: 在面板右上角坐标点一次真实鼠标
+        if not clicked:
+            try:
+                x, y = info["close_xy"]
+                _mouse_click(sb, x, y)
+                print(f"🖱️ 坐标点击隐私面板右上角 ({x:.0f}, {y:.0f})")
+            except Exception as e:
+                print(f"⚠️ 鼠标点击隐私面板失败: {e}")
+        sb.sleep(2)
+        if _privacy_panel_rect(sb) is None:
+            print("✅ 隐私面板已关闭")
+            return True
+        if i < attempts - 1:
+            print("⏳ 隐私面板还没关掉, 重试...")
+    ok = _privacy_panel_rect(sb) is None
+    print("✅ 隐私面板已关闭" if ok else "❌ 隐私面板未能关闭")
+    return ok
+
+
+def close_privacy_panel(sb, attempts=3) -> bool:
+    """隐私面板盖着就点右上角 X 关掉; 没有面板直接返回 True。面板消失才算成功。永不抛错。"""
+    if not is_privacy_panel(sb):
+        return True
+    # 切 iframe / 调 driver 必须走 WebDriver: 先连上 chromedriver, 结束后恢复原状态
+    was_connected = _uc_connect(sb)
+    try:
+        return _close_privacy_panel(sb, attempts)
+    except Exception as e:
+        print(f"⚠️ 关闭隐私面板出错: {type(e).__name__}: {str(e)[:80]}")
+        try:
+            return not is_privacy_panel(sb)
+        except Exception:
+            return False
+    finally:
+        if not was_connected:
+            try:
+                sb.disconnect()
+            except Exception:
+                pass
+
+
+def ensure_no_privacy_panel(sb) -> bool:
+    """Turnstile 点击前确认隐私面板已关掉: 检测到就点 X 关掉, 没有就跳过。永不抛错。"""
+    try:
+        if not is_privacy_panel(sb):
+            return True
+        return close_privacy_panel(sb)
+    except Exception as e:
+        print(f"⚠️ 处理隐私面板出错: {type(e).__name__}: {str(e)[:80]}")
+        return False
+
+
+def diag_privacy_panel(sb):
+    """终局诊断里打印隐私面板状态 (与 diag_turnstile_dom 并列)。永不抛错。"""
+    try:
+        info = _privacy_panel_rect(sb)
+        if info is None:
+            print("   [privacy] state=absent")
+        else:
+            r = info["rect"]
+            print(f"   [privacy] state=present rect={r[0]}x{r[1]} {r[2]}x{r[3]} close_xy={info['close_xy']}")
+    except Exception as e:
+        print(f"   [privacy] state=unknown ({type(e).__name__})")
+
+
 def wait_turnstile_present(sb, timeout=12, interval=1.0) -> bool:
     """Turnstile 脚本异步渲染, 轮询等待组件出现。"""
     deadline = time.time() + timeout
@@ -744,10 +948,19 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             apply_timezone(sb)  # 时区覆盖可能在点击/重连后丢失, 每轮重设
             if is_ad_vignette(sb):   # 广告弹窗盖住验证框时先关掉
                 ensure_no_ad(sb)
+            # Turnstile 自带隐私面板 ("How your data is used") 也会盖住验证框 (#134 失败原因)
+            priv = "absent"
+            try:
+                if is_privacy_panel(sb):
+                    priv = "present"
+                    if ensure_no_privacy_panel(sb):
+                        priv = "closed"
+            except Exception:
+                priv = "unknown"
             st = js(sb, TURNSTILE_STATE_JS, {}) or {}
             print(f"🔎 第 {clicks} 轮状态: present={st.get('present')} iframe={st.get('iframe')} "
                   f"wrap={st.get('wrapRect')} box={st.get('box')} token={st.get('token')} "
-                  f"ts={st.get('ts')} win={st.get('win')} env={st.get('env')}")
+                  f"ts={st.get('ts')} win={st.get('win')} env={st.get('env')} privacy={priv}")
             cdp_ifr = _cdp_turnstile_iframes(sb)
             if cdp_ifr is not None:
                 print(f"🔎 CDP 穿透 iframe: {cdp_ifr}")
@@ -842,7 +1055,7 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
-SCRIPT_VERSION = "2026-12-28-ad-close-v3-zh-window-check-v1"
+SCRIPT_VERSION = "2026-12-31-privacy-panel-v1"
 
 
 # 主流程
@@ -908,6 +1121,10 @@ def main():
                         print("❌ 登录界面的 Turnstile 验证失败, 打印现场诊断:")
                         try:
                             diag_turnstile_dom(sb)
+                        except Exception:
+                            pass
+                        try:
+                            diag_privacy_panel(sb)
                         except Exception:
                             pass
                         try:
@@ -1061,6 +1278,10 @@ def main():
                 print("❌ Turnstile 验证最终未通过, 打印现场诊断:")
                 try:
                     diag_turnstile_dom(sb)
+                except Exception:
+                    pass
+                try:
+                    diag_privacy_panel(sb)
                 except Exception:
                     pass
                 try:
